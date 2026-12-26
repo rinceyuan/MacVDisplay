@@ -7,21 +7,24 @@ Designed for **headless / clamshell-closed Macs** used for remote automation, sc
 ## Features
 
 - **Native & lightweight**: Single Swift binary (~0% idle CPU, <10 MB RAM), zero third-party dependencies.
-- **On-demand or always-on**: Turn the virtual display on/off from the CLI (`vdisplay on` / `vdisplay off`) or configure a `launchd` LaunchAgent (`vdisplay autostart on`).
-- **Intel & Apple Silicon**: Works on modern macOS versions that expose `CGVirtualDisplay` in `CoreGraphics.framework`.
-- **Configurable**: Custom logical resolution, refresh rate, optional 2x HiDPI backing scale, and display name.
-- **Scriptable**: `vdisplay status --json` outputs machine-readable daemon and display state.
+- **Clamshell-adaptive (`--clamshell-only`)**: Automatically enables the virtual display when your MacBook lid is closed with no external physical monitor attached, and pauses into standby the moment you open the lid or plug in a real display.
+- **Built-in resolution matching (`--match-builtin`)**: Automatically matches your Mac's built-in Apple display logical resolution (even while clamshell-closed) so windows keep their exact layout across lid open/close transitions.
+- **On-demand or always-on**: Control from the CLI (`vdisplay on` / `off` / `restart` / `logs`) or install a self-recovering `launchd` LaunchAgent (`vdisplay autostart on`).
+- **Intel & Apple Silicon**: Universal binary support (`x86_64` + `arm64`) on modern macOS versions exposing `CGVirtualDisplay`.
+- **Scriptable**: `vdisplay status --json` outputs machine-readable daemon, lock-screen, clamshell, and display state.
 
 ## Requirements
 
 - macOS 12+ (tested on Intel MacBook Pro running macOS 26)
-- Xcode Command Line Tools (`swiftc`)
+- Xcode Command Line Tools (`swiftc`) to build from source, or download a prebuilt universal binary from [GitHub Releases](https://github.com/rinceyuan/MacVDisplay/releases)
 
-## Build & Install
+## Build, Test & Install
 
 ```bash
-make build
-make install   # installs to /usr/local/bin/vdisplay (override with PREFIX=~/.local)
+make build       # native architecture binary -> build/vdisplay
+make universal   # universal x86_64 + arm64 binary -> build/vdisplay-universal
+make test        # run automated regression test suite
+make install     # install to /usr/local/bin/vdisplay (override with PREFIX=~/.local)
 ```
 
 ## Usage
@@ -30,15 +33,23 @@ make install   # installs to /usr/local/bin/vdisplay (override with PREFIX=~/.lo
 # Start a 1920x1080@60Hz virtual display in the background
 vdisplay on
 
-# Start with custom resolution and HiDPI enabled
+# Match your MacBook's built-in logical resolution and only activate when clamshell-closed
+vdisplay on --match-builtin --clamshell-only
+
+# Start with custom resolution and 2x HiDPI enabled
 vdisplay on --width 1920 --height 1080 --refresh 60 --hidpi --name "Headless Display"
 
-# Restart with a new configuration
-vdisplay on --width 1440 --height 900 --restart
+# Restart preserving current settings (or override specific options)
+vdisplay restart
+vdisplay restart --width 1440 --height 900 --no-hidpi
 
-# Check daemon, lock screen, and macOS display status
+# Check daemon, lock screen, clamshell, and macOS display status
 vdisplay status
 vdisplay status --json
+
+# View or follow daemon logs
+vdisplay logs -n 50
+vdisplay logs -f
 
 # Wake the display subsystem (useful on clamshell-closed Macs before screencapture)
 vdisplay wake
@@ -47,7 +58,7 @@ vdisplay wake
 vdisplay off
 
 # Enable / disable automatic startup on login via LaunchAgent
-vdisplay autostart on --width 1920 --height 1080
+vdisplay autostart on --match-builtin --clamshell-only
 vdisplay autostart off
 ```
 
