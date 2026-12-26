@@ -158,6 +158,42 @@ func releaseFileLock(_ fd: Int32) {
     }
 }
 
+func writePIDToLockFD(_ fd: Int32, pid: Int32) {
+    _ = ftruncate(fd, 0)
+    _ = lseek(fd, 0, SEEK_SET)
+    let text = "\(pid)\n"
+    _ = text.withCString { ptr in
+        write(fd, ptr, strlen(ptr))
+    }
+}
+
+func readLockedDaemonPID() -> Int32? {
+    let fd = open(daemonLockURL().path, O_RDWR | O_CLOEXEC)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+        // Lock was NOT held by any running daemon
+        _ = flock(fd, LOCK_UN)
+        return nil
+    }
+    var buf = [CChar](repeating: 0, count: 64)
+    let n = read(fd, &buf, buf.count - 1)
+    guard n > 0 else { return nil }
+    let raw = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let pid = Int32(raw), isVDisplayProcess(pid) else { return nil }
+    return pid
+}
+
+func findRunningDaemon() -> (pid: Int32, state: DaemonState?)? {
+    if let state = readState(), isVDisplayProcess(state.pid) {
+        return (state.pid, state)
+    }
+    if let lockPID = readLockedDaemonPID() {
+        return (lockPID, nil)
+    }
+    return nil
+}
+
 func withControlLock<T>(_ body: () -> T) -> T {
     guard let fd = acquireFileLock(at: controlLockURL(), nonBlocking: false) else {
         fputs("Error: failed to acquire control lock at \(controlLockURL().path)\n", stderr)
@@ -305,11 +341,17 @@ func parseConfigArgs(_ args: [String], allowDaemonFlags: Bool = true) -> (config
         case "--hidpi":
             config.hiDPI = true
         case "--name":
-            if i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") {
-                config.name = args[i + 1]
-                i += 1
+            if i + 1 < args.count {
+                let candidate = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty && !candidate.hasPrefix("--") && !candidate.contains("\n") && !candidate.contains("\r") {
+                    config.name = candidate
+                    i += 1
+                } else {
+                    fputs("Error: --name requires a non-empty single-line value\n", stderr)
+                    exit(2)
+                }
             } else {
-                fputs("Error: --name requires a non-empty value\n", stderr)
+                fputs("Error: --name requires a non-empty single-line value\n", stderr)
                 exit(2)
             }
         case "--foreground":
@@ -358,16 +400,26 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
         _ = setsid()
     }
 
+    let daemonLockFD: Int32
     if restart {
-        _ = stopDaemonUnlocked(quiet: true)
-    }
-
-    guard let daemonLockFD = acquireFileLock(at: daemonLockURL(), nonBlocking: true) else {
-        fputs("Error: another vdisplay daemon is already running (lock held on \(daemonLockURL().path))\n", stderr)
-        exit(1)
+        daemonLockFD = withControlLock {
+            _ = stopDaemonUnlocked(quiet: true)
+            guard let fd = acquireFileLock(at: daemonLockURL(), nonBlocking: true) else {
+                fputs("Error: another vdisplay daemon is already running (lock held on \(daemonLockURL().path))\n", stderr)
+                exit(1)
+            }
+            return fd
+        }
+    } else {
+        guard let fd = acquireFileLock(at: daemonLockURL(), nonBlocking: true) else {
+            fputs("Error: another vdisplay daemon is already running (lock held on \(daemonLockURL().path))\n", stderr)
+            exit(1)
+        }
+        daemonLockFD = fd
     }
 
     let myPID = getpid()
+    writePIDToLockFD(daemonLockFD, pid: myPID)
     let scale: UInt32 = config.hiDPI ? 2 : 1
     let maxW = config.width * scale
     let maxH = config.height * scale
@@ -466,33 +518,35 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
 }
 
 func stopDaemonUnlocked(quiet: Bool = false) -> Bool {
-    guard let state = readState() else {
-        if !quiet {
+    guard let running = findRunningDaemon() else {
+        if let stale = readState() {
+            removeState(expectedPID: stale.pid)
+            if !quiet {
+                print("Cleaned up stale state (pid \(stale.pid) is no longer a vdisplay process).")
+            }
+        } else if !quiet {
             print("Virtual display is not running.")
         }
         return false
     }
 
-    if !isVDisplayProcess(state.pid) {
-        removeState(expectedPID: state.pid)
-        if !quiet {
-            print("Cleaned up stale state (pid \(state.pid) is no longer a vdisplay process).")
-        }
-        return false
-    }
-
-    kill(state.pid, SIGTERM)
+    let pid = running.pid
+    kill(pid, SIGTERM)
     let deadline = Date().addingTimeInterval(5.0)
-    while Date() < deadline && isVDisplayProcess(state.pid) {
+    while Date() < deadline && isVDisplayProcess(pid) {
         usleep(100_000)
     }
-    if isVDisplayProcess(state.pid) {
-        kill(state.pid, SIGKILL)
+    if isVDisplayProcess(pid) {
+        kill(pid, SIGKILL)
         usleep(200_000)
     }
-    removeState(expectedPID: state.pid)
+    removeState(expectedPID: pid)
     if !quiet {
-        print("Stopped virtual display (id=\(state.displayID), pid=\(state.pid)).")
+        if let state = running.state {
+            print("Stopped virtual display (id=\(state.displayID), pid=\(pid)).")
+        } else {
+            print("Stopped virtual display daemon (pid=\(pid), recovered via lock file).")
+        }
     }
     return true
 }
@@ -529,11 +583,15 @@ func waitForDisplayActive(_ displayID: UInt32, config: DisplayConfig, timeout: T
 
 func startBackground(config: DisplayConfig, restart: Bool) {
     withControlLock {
-        if let existing = readState(), isVDisplayProcess(existing.pid) {
+        if let running = findRunningDaemon() {
             if restart {
                 _ = stopDaemonUnlocked(quiet: true)
             } else {
-                print("Virtual display is already running (id=\(existing.displayID), pid=\(existing.pid), \(existing.config.width)x\(existing.config.height)@\(formatRefresh(existing.config.refreshRate)), hiDPI=\(existing.config.hiDPI)).")
+                if let existing = running.state {
+                    print("Virtual display is already running (id=\(existing.displayID), pid=\(existing.pid), \(existing.config.width)x\(existing.config.height)@\(formatRefresh(existing.config.refreshRate)), hiDPI=\(existing.config.hiDPI)).")
+                } else {
+                    print("Virtual display daemon is already running (pid=\(running.pid), state file missing).")
+                }
                 print("Use 'vdisplay off' or 'vdisplay on --restart' to reconfigure.")
                 return
             }
@@ -608,15 +666,15 @@ func startBackground(config: DisplayConfig, restart: Bool) {
 }
 
 func showStatus(asJSON: Bool) {
-    let rawState = readState()
-    let aliveState: DaemonState? = (rawState != nil && isVDisplayProcess(rawState!.pid)) ? rawState : nil
+    let running = findRunningDaemon()
+    let aliveState: DaemonState? = running?.state
     let online = listDisplays(activeOnly: false)
     let active = listDisplays(activeOnly: true)
     let autostart = FileManager.default.fileExists(atPath: launchAgentURL().path)
     let locked = isScreenLocked()
 
     let output = StatusOutput(
-        running: aliveState != nil,
+        running: running != nil,
         daemon: aliveState,
         screenLocked: locked,
         onlineDisplays: online,
@@ -637,6 +695,8 @@ func showStatus(asJSON: Bool) {
         print("Daemon:    running (pid=\(d.pid), displayID=\(d.displayID))")
         print("Config:    \(d.config.width)x\(d.config.height)@\(formatRefresh(d.config.refreshRate)) hiDPI=\(d.config.hiDPI) name=\"\(d.config.name)\"")
         print("Started:   \(d.startedAt)")
+    } else if let r = running {
+        print("Daemon:    running (pid=\(r.pid), state file missing)")
     } else {
         print("Daemon:    stopped")
     }
@@ -660,21 +720,28 @@ func showStatus(asJSON: Bool) {
     }
 }
 
-func runLaunchctl(_ args: [String]) -> Int32 {
+func runLaunchctl(_ args: [String]) -> (status: Int32, stderr: String) {
     let proc = Process()
+    let errPipe = Pipe()
     proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
     proc.arguments = args
     proc.standardOutput = FileHandle.nullDevice
-    proc.standardError = FileHandle.nullDevice
-    try? proc.run()
-    proc.waitUntilExit()
-    return proc.terminationStatus
+    proc.standardError = errPipe
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+    } catch {
+        return (1, error.localizedDescription)
+    }
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return (proc.terminationStatus, errStr)
 }
 
 func waitForLaunchAgentUnloaded(uid: uid_t, timeout: TimeInterval = 3.0) {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
-        if runLaunchctl(["print", "gui/\(uid)/\(launchAgentLabel)"]) != 0 {
+        if runLaunchctl(["print", "gui/\(uid)/\(launchAgentLabel)"]).status != 0 {
             return
         }
         usleep(100_000)
@@ -710,7 +777,7 @@ func enableAutostart(config: DisplayConfig) {
             let dir = launchAgentURL().deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-            let oldPID = readState()?.pid
+            let oldPID = findRunningDaemon()?.pid
             let uid = getuid()
             _ = runLaunchctl(["bootout", "gui/\(uid)/\(launchAgentLabel)"])
             waitForLaunchAgentUnloaded(uid: uid)
@@ -719,9 +786,11 @@ func enableAutostart(config: DisplayConfig) {
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try data.write(to: launchAgentURL(), options: .atomic)
 
-            let rc = runLaunchctl(["bootstrap", "gui/\(uid)", launchAgentURL().path])
-            if rc != 0 {
-                fputs("Error: launchctl bootstrap exited with code \(rc)\n", stderr)
+            let res = runLaunchctl(["bootstrap", "gui/\(uid)", launchAgentURL().path])
+            if res.status != 0 {
+                try? FileManager.default.removeItem(at: launchAgentURL())
+                let detail = res.stderr.isEmpty ? "" : ": \(res.stderr)"
+                fputs("Error: launchctl bootstrap exited with code \(res.status)\(detail)\n", stderr)
                 exit(1)
             }
 
