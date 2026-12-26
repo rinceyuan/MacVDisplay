@@ -1,5 +1,10 @@
 # MacVDisplay
 
+[![CI](https://github.com/rinceyuan/MacVDisplay/actions/workflows/ci.yml/badge.svg)](https://github.com/rinceyuan/MacVDisplay/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/rinceyuan/MacVDisplay)](https://github.com/rinceyuan/MacVDisplay/releases)
+![Platform](https://img.shields.io/badge/macOS-12%2B%20(Intel%20%7C%20Apple%20Silicon)-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 A lightweight, zero-dependency macOS command-line tool that creates and manages native GPU-composited virtual displays using CoreGraphics' `CGVirtualDisplay` API — no hardware dummy plug required.
 
 Designed for **headless / clamshell-closed Macs** used for remote automation, screen capture (`screencapture`), VNC / Screen Sharing, and AI agent GUI control without menu-bar bloat.
