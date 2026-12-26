@@ -446,19 +446,25 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
     var display: CGVirtualDisplay?
     var shuttingDown = false
 
-    let performShutdown: () -> Void = {
+    let performShutdown: (Int32) -> Void = { exitCode in
         guard !shuttingDown else { return }
         shuttingDown = true
         _ = display?.displayID
         display = nil
         removeState(expectedPID: myPID)
         releaseFileLock(daemonLockFD)
-        exit(0)
+        exit(exitCode)
     }
 
-    descriptor.terminationHandler = { _, _ in
+    descriptor.terminationHandler = { _, error in
         DispatchQueue.main.async {
-            performShutdown()
+            if let err = error {
+                fputs("Virtual display terminated by WindowServer (\(err)); exiting for recovery\n", stderr)
+            } else {
+                fputs("Virtual display terminated by WindowServer; exiting for recovery\n", stderr)
+            }
+            fflush(stderr)
+            performShutdown(1)
         }
     }
 
@@ -509,8 +515,8 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
     let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 
-    sigTerm.setEventHandler(handler: performShutdown)
-    sigInt.setEventHandler(handler: performShutdown)
+    sigTerm.setEventHandler { performShutdown(0) }
+    sigInt.setEventHandler { performShutdown(0) }
     sigTerm.resume()
     sigInt.resume()
 

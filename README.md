@@ -55,6 +55,7 @@ vdisplay autostart off
 
 - **Dual-GPU MacBooks**: Keeping a virtual display active may engage the discrete GPU (e.g., AMD Radeon Pro on Intel MacBook Pro). Use on-demand `vdisplay on` / `vdisplay off` when you want minimal idle power and heat.
 - **Lock Screen**: `CGVirtualDisplay` runs inside an active logged-in GUI session. Keep the desktop unlocked if you need `screencapture` to capture application windows rather than the lock screen.
+- **Autostart Behavior**: Run `make install` before `vdisplay autostart on` so the LaunchAgent points to the installed binary. `vdisplay off` stops the display cleanly without `launchd` respawning it, while unexpected WindowServer terminations exit non-zero so `launchd` automatically recovers the display.
 - **Private API**: `CGVirtualDisplay` is an undocumented private CoreGraphics API (the same mechanism used by Sidecar, BetterDisplay, and DeskPad). Future macOS updates may change its behavior.
 
 ## License
