@@ -462,12 +462,12 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
         }
     }
 
-    guard let createdDisplay = CGVirtualDisplay(descriptor: descriptor) else {
+    display = CGVirtualDisplay(descriptor: descriptor)
+    guard let displayID = display?.displayID else {
         releaseFileLock(daemonLockFD)
         fputs("Error: failed to initialize CGVirtualDisplay\n", stderr)
         exit(1)
     }
-    display = createdDisplay
 
     // Put the requested logical resolution first so CoreGraphics activates the intended HiDPI scaled mode by default
     let modes: [CGVirtualDisplayMode] = [
@@ -479,7 +479,7 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
     settings.rotation = 0
     settings.modes = modes
 
-    guard createdDisplay.apply(settings) else {
+    guard display?.apply(settings) == true else {
         display = nil
         releaseFileLock(daemonLockFD)
         fputs("Error: failed to apply CGVirtualDisplaySettings\n", stderr)
@@ -490,7 +490,7 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
 
     let state = DaemonState(
         pid: myPID,
-        displayID: createdDisplay.displayID,
+        displayID: displayID,
         config: config,
         startedAt: isoNow()
     )
@@ -500,7 +500,7 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
         fputs("Warning: failed to write state file: \(error)\n", stderr)
     }
 
-    print("Virtual display active: id=\(createdDisplay.displayID) \(config.width)x\(config.height)@\(formatRefresh(config.refreshRate)) hiDPI=\(config.hiDPI) name=\"\(config.name)\" pid=\(myPID)")
+    print("Virtual display active: id=\(displayID) \(config.width)x\(config.height)@\(formatRefresh(config.refreshRate)) hiDPI=\(config.hiDPI) name=\"\(config.name)\" pid=\(myPID)")
     fflush(stdout)
 
     signal(SIGTERM, SIG_IGN)
@@ -514,7 +514,9 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
     sigTerm.resume()
     sigInt.resume()
 
-    dispatchMain()
+    withExtendedLifetime((sigTerm, sigInt)) {
+        dispatchMain()
+    }
 }
 
 func stopDaemonUnlocked(quiet: Bool = false) -> Bool {
@@ -523,6 +525,11 @@ func stopDaemonUnlocked(quiet: Bool = false) -> Bool {
             removeState(expectedPID: stale.pid)
             if !quiet {
                 print("Cleaned up stale state (pid \(stale.pid) is no longer a vdisplay process).")
+            }
+        } else if FileManager.default.fileExists(atPath: stateFileURL().path) {
+            removeState()
+            if !quiet {
+                print("Cleaned up corrupt state file (virtual display is not running).")
             }
         } else if !quiet {
             print("Virtual display is not running.")
@@ -729,11 +736,12 @@ func runLaunchctl(_ args: [String]) -> (status: Int32, stderr: String) {
     proc.standardError = errPipe
     do {
         try proc.run()
-        proc.waitUntilExit()
     } catch {
         return (1, error.localizedDescription)
     }
+    // Drain stderr before waitUntilExit to avoid pipe-buffer deadlocks
     let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
     let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return (proc.terminationStatus, errStr)
 }
