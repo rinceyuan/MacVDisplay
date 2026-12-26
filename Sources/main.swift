@@ -24,6 +24,9 @@ struct DisplayInfo: Codable {
     let id: UInt32
     let width: Int
     let height: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let refreshRate: Double
     let active: Bool
     let main: Bool
     let builtin: Bool
@@ -36,6 +39,48 @@ struct StatusOutput: Codable {
     let onlineDisplays: [DisplayInfo]
     let activeDisplays: [DisplayInfo]
     let autostartEnabled: Bool
+}
+
+func formatRefresh(_ hz: Double) -> String {
+    if hz.rounded() == hz {
+        return "\(Int(hz))Hz"
+    }
+    return String(format: "%.2fHz", hz)
+}
+
+func resolvedExecutablePath() -> String {
+    var size: UInt32 = 0
+    _ = _NSGetExecutablePath(nil, &size)
+    if size > 0 {
+        var buf = [CChar](repeating: 0, count: Int(size))
+        if _NSGetExecutablePath(&buf, &size) == 0 {
+            let raw = String(cString: buf)
+            return URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+        }
+    }
+    let arg0 = CommandLine.arguments[0]
+    return URL(fileURLWithPath: arg0).resolvingSymlinksInPath().path
+}
+
+func processExecutablePath(_ pid: Int32) -> String? {
+    guard pid > 0 else { return nil }
+    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+    guard len > 0 else { return nil }
+    return String(cString: buf)
+}
+
+func isVDisplayProcess(_ pid: Int32) -> Bool {
+    guard pid > 0 else { return false }
+    if kill(pid, 0) != 0 && errno != EPERM {
+        return false
+    }
+    guard let path = processExecutablePath(pid) else {
+        return false
+    }
+    let actualName = URL(fileURLWithPath: path).lastPathComponent
+    let expectedName = URL(fileURLWithPath: resolvedExecutablePath()).lastPathComponent
+    return actualName == expectedName || actualName == "vdisplay"
 }
 
 func isScreenLocked() -> Bool {
@@ -51,16 +96,22 @@ func isScreenLocked() -> Bool {
     return false
 }
 
-func wakeDisplaySubsystem() {
+@discardableResult
+func wakeDisplaySubsystem() -> Bool {
     var assertionID: IOPMAssertionID = 0
-    _ = IOPMAssertionDeclareUserActivity(
+    let ret = IOPMAssertionDeclareUserActivity(
         "MacVDisplay wake display" as CFString,
         kIOPMUserActiveLocal,
         &assertionID
     )
+    guard ret == kIOReturnSuccess else {
+        return false
+    }
     if assertionID != 0 {
+        usleep(100_000)
         IOPMAssertionRelease(assertionID)
     }
+    return true
 }
 
 func configDirectory() -> URL {
@@ -91,14 +142,6 @@ func isoNow() -> String {
     return formatter.string(from: Date())
 }
 
-func isProcessAlive(_ pid: Int32) -> Bool {
-    guard pid > 0 else { return false }
-    if kill(pid, 0) == 0 {
-        return true
-    }
-    return errno == EPERM
-}
-
 func readState() -> DaemonState? {
     guard let data = try? Data(contentsOf: stateFileURL()),
           let state = try? JSONDecoder().decode(DaemonState.self, from: data) else {
@@ -115,8 +158,21 @@ func writeState(_ state: DaemonState) throws {
     try data.write(to: stateFileURL(), options: .atomic)
 }
 
-func removeState() {
+func removeState(expectedPID: Int32? = nil) {
+    if let pid = expectedPID, let existing = readState(), existing.pid != pid {
+        return
+    }
     try? FileManager.default.removeItem(at: stateFileURL())
+}
+
+func rotateLogIfNeeded(maxBytes: UInt64 = 1_048_576) {
+    let url = logFileURL()
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+          let size = attrs[.size] as? UInt64,
+          size > maxBytes else {
+        return
+    }
+    try? Data().write(to: url, options: .atomic)
 }
 
 func listDisplays(activeOnly: Bool) -> [DisplayInfo] {
@@ -128,10 +184,19 @@ func listDisplays(activeOnly: Bool) -> [DisplayInfo] {
     guard err == .success else { return [] }
     let mainID = CGMainDisplayID()
     return ids.prefix(Int(count)).map { id in
-        DisplayInfo(
+        let mode = CGDisplayCopyDisplayMode(id)
+        let logicalW = mode?.width ?? CGDisplayPixelsWide(id)
+        let logicalH = mode?.height ?? CGDisplayPixelsHigh(id)
+        let pixelW = mode?.pixelWidth ?? logicalW
+        let pixelH = mode?.pixelHeight ?? logicalH
+        let refresh = mode?.refreshRate ?? 0.0
+        return DisplayInfo(
             id: id,
-            width: CGDisplayPixelsWide(id),
-            height: CGDisplayPixelsHigh(id),
+            width: logicalW,
+            height: logicalH,
+            pixelWidth: pixelW,
+            pixelHeight: pixelH,
+            refreshRate: refresh,
             active: CGDisplayIsActive(id) != 0,
             main: id == mainID,
             builtin: CGDisplayIsBuiltin(id) != 0
@@ -154,8 +219,8 @@ func printUsage() {
       vdisplay --help                 Show this help
 
     Options (for 'on' and 'autostart on'):
-      --width <px>       Logical width in pixels (default: 1920)
-      --height <px>      Logical height in pixels (default: 1080)
+      --width <px>       Logical width in pixels (default: 1920; max backing 7680)
+      --height <px>      Logical height in pixels (default: 1080; max backing 4320)
       --refresh <hz>     Refresh rate in Hz (default: 60)
       --hidpi            Enable 2x HiDPI backing scale (default: off)
       --name <title>     Display name shown in macOS (default: "Virtual Display")
@@ -165,10 +230,11 @@ func printUsage() {
     print(text)
 }
 
-func parseConfigArgs(_ args: [String]) -> (config: DisplayConfig, foreground: Bool, restart: Bool) {
+func parseConfigArgs(_ args: [String]) -> (config: DisplayConfig, foreground: Bool, restart: Bool, detached: Bool) {
     var config = DisplayConfig()
     var foreground = false
     var restart = false
+    var detached = false
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -199,27 +265,43 @@ func parseConfigArgs(_ args: [String]) -> (config: DisplayConfig, foreground: Bo
         case "--hidpi":
             config.hiDPI = true
         case "--name":
-            if i + 1 < args.count, !args[i + 1].isEmpty {
+            if i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") {
                 config.name = args[i + 1]
                 i += 1
             } else {
-                fputs("Error: --name requires a non-empty string\n", stderr)
+                fputs("Error: --name requires a non-empty value\n", stderr)
                 exit(2)
             }
         case "--foreground":
             foreground = true
         case "--restart":
             restart = true
+        case "--detached":
+            detached = true
         default:
             fputs("Error: unknown option '\(args[i])'\n", stderr)
             exit(2)
         }
         i += 1
     }
-    return (config, foreground, restart)
+
+    let scale: UInt32 = config.hiDPI ? 2 : 1
+    if config.width * scale > 7680 || config.height * scale > 4320 {
+        fputs("Error: backing resolution \(config.width * scale)x\(config.height * scale) exceeds maximum 7680x4320 (note: --hidpi doubles backing pixels)\n", stderr)
+        exit(2)
+    }
+
+    return (config, foreground, restart, detached)
 }
 
-func runDaemon(config: DisplayConfig) -> Never {
+func runDaemon(config: DisplayConfig, detached: Bool) -> Never {
+    // Detach from caller's terminal/SSH session and ignore SIGHUP so closing the shell never kills the display
+    signal(SIGHUP, SIG_IGN)
+    if detached {
+        _ = setsid()
+    }
+
+    let myPID = getpid()
     let scale: UInt32 = config.hiDPI ? 2 : 1
     let maxW = config.width * scale
     let maxH = config.height * scale
@@ -243,17 +325,29 @@ func runDaemon(config: DisplayConfig) -> Never {
     descriptor.bluePrimary = CGPoint(x: 0.1500, y: 0.0600)
     descriptor.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
 
-    var shouldExit = false
-    descriptor.terminationHandler = { _, _ in
-        shouldExit = true
-        removeState()
+    var display: CGVirtualDisplay?
+    var shuttingDown = false
+
+    let performShutdown: () -> Void = {
+        guard !shuttingDown else { return }
+        shuttingDown = true
+        _ = display?.displayID
+        display = nil
+        removeState(expectedPID: myPID)
         exit(0)
     }
 
-    guard let display = CGVirtualDisplay(descriptor: descriptor) else {
+    descriptor.terminationHandler = { _, _ in
+        DispatchQueue.main.async {
+            performShutdown()
+        }
+    }
+
+    guard let createdDisplay = CGVirtualDisplay(descriptor: descriptor) else {
         fputs("Error: failed to initialize CGVirtualDisplay\n", stderr)
         exit(1)
     }
+    display = createdDisplay
 
     var modes: [CGVirtualDisplayMode] = []
     if config.hiDPI {
@@ -266,7 +360,8 @@ func runDaemon(config: DisplayConfig) -> Never {
     settings.rotation = 0
     settings.modes = modes
 
-    guard display.apply(settings) else {
+    guard createdDisplay.apply(settings) else {
+        display = nil
         fputs("Error: failed to apply CGVirtualDisplaySettings\n", stderr)
         exit(1)
     }
@@ -274,8 +369,8 @@ func runDaemon(config: DisplayConfig) -> Never {
     wakeDisplaySubsystem()
 
     let state = DaemonState(
-        pid: getpid(),
-        displayID: display.displayID,
+        pid: myPID,
+        displayID: createdDisplay.displayID,
         config: config,
         startedAt: isoNow()
     )
@@ -285,7 +380,7 @@ func runDaemon(config: DisplayConfig) -> Never {
         fputs("Warning: failed to write state file: \(error)\n", stderr)
     }
 
-    print("Virtual display active: id=\(display.displayID) \(config.width)x\(config.height)@\(Int(config.refreshRate))Hz hiDPI=\(config.hiDPI) name=\"\(config.name)\" pid=\(getpid())")
+    print("Virtual display active: id=\(createdDisplay.displayID) \(config.width)x\(config.height)@\(formatRefresh(config.refreshRate)) hiDPI=\(config.hiDPI) name=\"\(config.name)\" pid=\(myPID)")
     fflush(stdout)
 
     signal(SIGTERM, SIG_IGN)
@@ -294,22 +389,12 @@ func runDaemon(config: DisplayConfig) -> Never {
     let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 
-    let shutdown: () -> Void = {
-        _ = display.displayID
-        removeState()
-        exit(0)
-    }
-    sigTerm.setEventHandler(handler: shutdown)
-    sigInt.setEventHandler(handler: shutdown)
+    sigTerm.setEventHandler(handler: performShutdown)
+    sigInt.setEventHandler(handler: performShutdown)
     sigTerm.resume()
     sigInt.resume()
 
-    while !shouldExit {
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
-    }
-    _ = display
-    removeState()
-    exit(0)
+    dispatchMain()
 }
 
 func stopDaemon(quiet: Bool = false) -> Bool {
@@ -320,41 +405,57 @@ func stopDaemon(quiet: Bool = false) -> Bool {
         return false
     }
 
-    if !isProcessAlive(state.pid) {
-        removeState()
+    if !isVDisplayProcess(state.pid) {
+        removeState(expectedPID: state.pid)
         if !quiet {
-            print("Cleaned up stale state (pid \(state.pid) was not running).")
+            print("Cleaned up stale state (pid \(state.pid) is no longer a vdisplay process).")
         }
         return false
     }
 
     kill(state.pid, SIGTERM)
     let deadline = Date().addingTimeInterval(5.0)
-    while Date() < deadline && isProcessAlive(state.pid) {
+    while Date() < deadline && isVDisplayProcess(state.pid) {
         usleep(100_000)
     }
-    if isProcessAlive(state.pid) {
+    if isVDisplayProcess(state.pid) {
         kill(state.pid, SIGKILL)
         usleep(200_000)
     }
-    removeState()
+    removeState(expectedPID: state.pid)
     if !quiet {
         print("Stopped virtual display (id=\(state.displayID), pid=\(state.pid)).")
     }
     return true
 }
 
+func waitForDisplayActive(_ displayID: UInt32, expectedWidth: UInt32, expectedHeight: UInt32, timeout: TimeInterval = 5.0) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if let disp = listDisplays(activeOnly: true).first(where: { $0.id == displayID }),
+           disp.width == Int(expectedWidth),
+           disp.height == Int(expectedHeight) {
+            return true
+        }
+        usleep(100_000)
+    }
+    if let disp = listDisplays(activeOnly: true).first(where: { $0.id == displayID }) {
+        return disp.width > 1 && disp.height > 1
+    }
+    return false
+}
+
 func startBackground(config: DisplayConfig, restart: Bool) {
-    if let existing = readState(), isProcessAlive(existing.pid) {
+    if let existing = readState(), isVDisplayProcess(existing.pid) {
         if restart {
             _ = stopDaemon(quiet: true)
         } else {
-            print("Virtual display is already running (id=\(existing.displayID), pid=\(existing.pid), \(existing.config.width)x\(existing.config.height)@\(Int(existing.config.refreshRate))Hz, hiDPI=\(existing.config.hiDPI)).")
+            print("Virtual display is already running (id=\(existing.displayID), pid=\(existing.pid), \(existing.config.width)x\(existing.config.height)@\(formatRefresh(existing.config.refreshRate)), hiDPI=\(existing.config.hiDPI)).")
             print("Use 'vdisplay off' or 'vdisplay on --restart' to reconfigure.")
             return
         }
-    } else if readState() != nil {
-        removeState()
+    } else if let stale = readState() {
+        removeState(expectedPID: stale.pid)
     }
 
     do {
@@ -364,16 +465,11 @@ func startBackground(config: DisplayConfig, restart: Bool) {
         exit(1)
     }
 
-    let exePath = CommandLine.arguments[0]
-    let resolvedExe: String
-    if exePath.hasPrefix("/") {
-        resolvedExe = exePath
-    } else {
-        resolvedExe = Bundle.main.executablePath ?? exePath
-    }
+    rotateLogIfNeeded()
 
+    let resolvedExe = resolvedExecutablePath()
     var childArgs = [
-        "on", "--foreground",
+        "on", "--foreground", "--detached",
         "--width", String(config.width),
         "--height", String(config.height),
         "--refresh", String(config.refreshRate),
@@ -388,29 +484,36 @@ func startBackground(config: DisplayConfig, restart: Bool) {
     proc.arguments = childArgs
 
     let logURL = logFileURL()
-    FileManager.default.createFile(atPath: logURL.path, contents: nil)
-    if let logHandle = try? FileHandle(forWritingTo: logURL) {
-        logHandle.seekToEndOfFile()
-        proc.standardOutput = logHandle
-        proc.standardError = logHandle
+    if !FileManager.default.fileExists(atPath: logURL.path) {
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+    }
+    var logHandle: FileHandle?
+    if let handle = try? FileHandle(forWritingTo: logURL) {
+        handle.seekToEndOfFile()
+        proc.standardOutput = handle
+        proc.standardError = handle
+        logHandle = handle
     }
     proc.standardInput = FileHandle.nullDevice
 
     do {
         try proc.run()
     } catch {
+        try? logHandle?.close()
         fputs("Error: failed to launch background daemon: \(error)\n", stderr)
         exit(1)
     }
+    try? logHandle?.close()
 
     let deadline = Date().addingTimeInterval(5.0)
     while Date() < deadline {
-        if let state = readState(), state.pid == proc.processIdentifier, isProcessAlive(state.pid) {
-            // Wait briefly for WindowServer to activate the display
-            usleep(300_000)
-            let active = listDisplays(activeOnly: true)
-            let isActive = active.contains(where: { $0.id == state.displayID })
-            print("Started virtual display: id=\(state.displayID) \(config.width)x\(config.height)@\(Int(config.refreshRate))Hz hiDPI=\(config.hiDPI) active=\(isActive) pid=\(state.pid)")
+        if !proc.isRunning {
+            fputs("Error: daemon exited early (status \(proc.terminationStatus)). Check \(logURL.path)\n", stderr)
+            exit(1)
+        }
+        if let state = readState(), state.pid == proc.processIdentifier, isVDisplayProcess(state.pid) {
+            let isActive = waitForDisplayActive(state.displayID, expectedWidth: config.width, expectedHeight: config.height, timeout: 5.0)
+            print("Started virtual display: id=\(state.displayID) \(config.width)x\(config.height)@\(formatRefresh(config.refreshRate)) hiDPI=\(config.hiDPI) active=\(isActive) pid=\(state.pid)")
             return
         }
         usleep(100_000)
@@ -422,7 +525,7 @@ func startBackground(config: DisplayConfig, restart: Bool) {
 
 func showStatus(asJSON: Bool) {
     let rawState = readState()
-    let aliveState: DaemonState? = (rawState != nil && isProcessAlive(rawState!.pid)) ? rawState : nil
+    let aliveState: DaemonState? = (rawState != nil && isVDisplayProcess(rawState!.pid)) ? rawState : nil
     let online = listDisplays(activeOnly: false)
     let active = listDisplays(activeOnly: true)
     let autostart = FileManager.default.fileExists(atPath: launchAgentURL().path)
@@ -448,7 +551,7 @@ func showStatus(asJSON: Bool) {
 
     if let d = aliveState {
         print("Daemon:    running (pid=\(d.pid), displayID=\(d.displayID))")
-        print("Config:    \(d.config.width)x\(d.config.height)@\(Int(d.config.refreshRate))Hz hiDPI=\(d.config.hiDPI) name=\"\(d.config.name)\"")
+        print("Config:    \(d.config.width)x\(d.config.height)@\(formatRefresh(d.config.refreshRate)) hiDPI=\(d.config.hiDPI) name=\"\(d.config.name)\"")
         print("Started:   \(d.startedAt)")
     } else {
         print("Daemon:    stopped")
@@ -457,11 +560,19 @@ func showStatus(asJSON: Bool) {
     print("Screen:    \(locked ? "locked" : "unlocked")")
     print("Online displays (\(online.count)):")
     for disp in online {
-        print("  - id=\(disp.id) \(disp.width)x\(disp.height) active=\(disp.active) main=\(disp.main) builtin=\(disp.builtin)")
+        let backing = (disp.pixelWidth != disp.width || disp.pixelHeight != disp.height)
+            ? " (pixels: \(disp.pixelWidth)x\(disp.pixelHeight))"
+            : ""
+        let hz = disp.refreshRate > 0 ? " @\(formatRefresh(disp.refreshRate))" : ""
+        print("  - id=\(disp.id) \(disp.width)x\(disp.height)\(backing)\(hz) active=\(disp.active) main=\(disp.main) builtin=\(disp.builtin)")
     }
     print("Active displays (\(active.count)):")
     for disp in active {
-        print("  - id=\(disp.id) \(disp.width)x\(disp.height) main=\(disp.main) builtin=\(disp.builtin)")
+        let backing = (disp.pixelWidth != disp.width || disp.pixelHeight != disp.height)
+            ? " (pixels: \(disp.pixelWidth)x\(disp.pixelHeight))"
+            : ""
+        let hz = disp.refreshRate > 0 ? " @\(formatRefresh(disp.refreshRate))" : ""
+        print("  - id=\(disp.id) \(disp.width)x\(disp.height)\(backing)\(hz) main=\(disp.main) builtin=\(disp.builtin)")
     }
 }
 
@@ -477,7 +588,7 @@ func runLaunchctl(_ args: [String]) -> Int32 {
 }
 
 func enableAutostart(config: DisplayConfig) {
-    let resolvedExe = Bundle.main.executablePath ?? "/usr/local/bin/vdisplay"
+    let resolvedExe = resolvedExecutablePath()
     var programArgs = [
         resolvedExe, "on", "--foreground",
         "--width", String(config.width),
@@ -489,11 +600,12 @@ func enableAutostart(config: DisplayConfig) {
         programArgs.append("--hidpi")
     }
 
+    // Restart only on crash (non-zero exit), so 'vdisplay off' is honored without launchd respawning it
     let plist: [String: Any] = [
         "Label": launchAgentLabel,
         "ProgramArguments": programArgs,
         "RunAtLoad": true,
-        "KeepAlive": true,
+        "KeepAlive": ["SuccessfulExit": false],
         "StandardOutPath": logFileURL().path,
         "StandardErrorPath": logFileURL().path
     ]
@@ -503,17 +615,27 @@ func enableAutostart(config: DisplayConfig) {
         let dir = launchAgentURL().deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        // Stop any manually started daemon first
-        _ = stopDaemon(quiet: true)
         let uid = getuid()
         _ = runLaunchctl(["bootout", "gui/\(uid)/\(launchAgentLabel)"])
+        _ = stopDaemon(quiet: true)
 
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try data.write(to: launchAgentURL(), options: .atomic)
 
         let rc = runLaunchctl(["bootstrap", "gui/\(uid)", launchAgentURL().path])
         if rc != 0 {
-            fputs("Warning: launchctl bootstrap exited with code \(rc)\n", stderr)
+            fputs("Error: launchctl bootstrap exited with code \(rc)\n", stderr)
+            exit(1)
+        }
+
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if let state = readState(), isVDisplayProcess(state.pid) {
+                let isActive = waitForDisplayActive(state.displayID, expectedWidth: config.width, expectedHeight: config.height, timeout: 5.0)
+                print("Autostart enabled via \(launchAgentURL().path) (id=\(state.displayID), active=\(isActive), pid=\(state.pid))")
+                return
+            }
+            usleep(100_000)
         }
         print("Autostart enabled via \(launchAgentURL().path)")
     } catch {
@@ -550,15 +672,19 @@ case "--version", "-v", "version":
 case "on":
     let parsed = parseConfigArgs(Array(args.dropFirst()))
     if parsed.foreground {
-        runDaemon(config: parsed.config)
+        runDaemon(config: parsed.config, detached: parsed.detached)
     } else {
         startBackground(config: parsed.config, restart: parsed.restart)
     }
 case "off":
     _ = stopDaemon(quiet: false)
 case "wake":
-    wakeDisplaySubsystem()
-    print("Sent display wake user-activity assertion.")
+    if wakeDisplaySubsystem() {
+        print("Sent display wake user-activity assertion.")
+    } else {
+        fputs("Error: failed to declare IOKit display wake assertion\n", stderr)
+        exit(1)
+    }
 case "status":
     let asJSON = args.dropFirst().contains("--json")
     showStatus(asJSON: asJSON)

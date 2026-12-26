@@ -3,6 +3,8 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <libproc.h>
+#include <mach-o/dyld.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
