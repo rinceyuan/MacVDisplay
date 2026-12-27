@@ -23,7 +23,20 @@ Designed for **headless / clamshell-closed Macs** used for remote automation, sc
 - macOS 12+ (tested on Intel MacBook Pro running macOS 26)
 - Xcode Command Line Tools (`swiftc`) to build from source, or download a prebuilt universal binary from [GitHub Releases](https://github.com/rinceyuan/MacVDisplay/releases)
 
-## Build, Test & Install
+## Install
+
+### Quick Install (Prebuilt Universal Binary — No Xcode Required)
+
+Download the latest universal (`x86_64` + `arm64`) binary from [GitHub Releases](https://github.com/rinceyuan/MacVDisplay/releases):
+
+```bash
+curl -fsSL https://github.com/rinceyuan/MacVDisplay/releases/latest/download/MacVDisplay-v0.2.0-macos-universal.tar.gz \
+  | tar -xz --strip-components=1 -C /usr/local/bin ./vdisplay
+```
+
+*(Replace `v0.2.0` with a newer release tag if available, or download directly from the Releases page.)*
+
+### Build & Test from Source
 
 ```bash
 make build       # native architecture binary -> build/vdisplay
