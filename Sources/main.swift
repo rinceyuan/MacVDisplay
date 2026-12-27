@@ -75,6 +75,11 @@ struct StatusOutput: Codable {
 }
 
 var onDisplayReconfiguredCallback: (() -> Void)?
+// Module-level strong references so Swift -O ARC never releases active sources/display
+var retainedDisplay: CGVirtualDisplay?
+var retainedSigTerm: DispatchSourceSignal?
+var retainedSigInt: DispatchSourceSignal?
+var retainedPollTimer: DispatchSourceTimer?
 
 private func cgDisplayReconfigurationTrampoline(
     _ display: CGDirectDisplayID,
@@ -634,7 +639,6 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
     let maxW = config.width * scale
     let maxH = config.height * scale
 
-    var display: CGVirtualDisplay?
     var activeExpectedDisplayID: UInt32?
     var shuttingDown = false
 
@@ -642,12 +646,18 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
         guard !shuttingDown else { return }
         shuttingDown = true
         onDisplayReconfiguredCallback = nil
+        retainedPollTimer?.cancel()
+        retainedPollTimer = nil
+        retainedSigTerm?.cancel()
+        retainedSigTerm = nil
+        retainedSigInt?.cancel()
+        retainedSigInt = nil
         if config.clamshellOnly {
             CGDisplayRemoveReconfigurationCallback(cgDisplayReconfigurationTrampoline, nil)
         }
         activeExpectedDisplayID = nil
-        _ = display?.displayID
-        display = nil
+        _ = retainedDisplay?.displayID
+        retainedDisplay = nil
         removeState(expectedPID: myPID)
         releaseFileLock(daemonLockFD)
         exit(exitCode)
@@ -700,8 +710,8 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
             }
         }
 
-        display = CGVirtualDisplay(descriptor: descriptor)
-        guard let displayID = display?.displayID else {
+        retainedDisplay = CGVirtualDisplay(descriptor: descriptor)
+        guard let displayID = retainedDisplay?.displayID else {
             fputs("Error: failed to initialize CGVirtualDisplay\n", stderr)
             fflush(stderr)
             return false
@@ -715,8 +725,8 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
         settings.rotation = 0
         settings.modes = modes
 
-        guard display?.apply(settings) == true else {
-            display = nil
+        guard retainedDisplay?.apply(settings) == true else {
+            retainedDisplay = nil
             fputs("Error: failed to apply CGVirtualDisplaySettings\n", stderr)
             fflush(stderr)
             return false
@@ -731,16 +741,15 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
     }
 
     func deactivateVirtualDisplayForStandby() {
-        guard display != nil else { return }
-        let oldID = display?.displayID ?? 0
+        guard retainedDisplay != nil else { return }
+        let oldID = retainedDisplay?.displayID ?? 0
         activeExpectedDisplayID = nil
-        display = nil
+        retainedDisplay = nil
         persistState(displayID: 0)
         print("Virtual display paused (id=\(oldID)); physical display or open lid detected (pid=\(myPID))")
         fflush(stdout)
     }
 
-    var pollTimer: DispatchSourceTimer?
     if config.clamshellOnly {
         if shouldVirtualDisplayBeActive(currentVirtualID: nil) {
             guard activateVirtualDisplay() else {
@@ -755,12 +764,12 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
 
         let reconcile: () -> Void = {
             guard !shuttingDown else { return }
-            let wantActive = shouldVirtualDisplayBeActive(currentVirtualID: display?.displayID)
-            if wantActive && display == nil {
+            let wantActive = shouldVirtualDisplayBeActive(currentVirtualID: retainedDisplay?.displayID)
+            if wantActive && retainedDisplay == nil {
                 if !activateVirtualDisplay() {
                     performShutdown(1)
                 }
-            } else if !wantActive && display != nil {
+            } else if !wantActive && retainedDisplay != nil {
                 deactivateVirtualDisplayForStandby()
             }
         }
@@ -772,7 +781,7 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
         timer.schedule(deadline: .now() + 2.0, repeating: 2.0, leeway: .milliseconds(500))
         timer.setEventHandler(handler: reconcile)
         timer.resume()
-        pollTimer = timer
+        retainedPollTimer = timer
     } else {
         guard activateVirtualDisplay() else {
             performShutdown(1)
@@ -790,10 +799,13 @@ func runDaemon(config: DisplayConfig, detached: Bool, restart: Bool) -> Never {
     sigInt.setEventHandler { performShutdown(0) }
     sigTerm.resume()
     sigInt.resume()
+    retainedSigTerm = sigTerm
+    retainedSigInt = sigInt
 
-    withExtendedLifetime((sigTerm, sigInt, pollTimer)) {
-        dispatchMain()
-    }
+    // Pump CFRunLoop so both DispatchQueue.main sources and CoreGraphics reconfiguration callbacks fire
+    RunLoop.main.run()
+    performShutdown(0)
+    exit(0)
 }
 
 func stopDaemonUnlocked(quiet: Bool = false) -> Bool {
